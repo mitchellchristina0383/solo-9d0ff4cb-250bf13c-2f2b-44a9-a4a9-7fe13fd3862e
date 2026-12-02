@@ -10,7 +10,9 @@ from flask import Flask, jsonify, render_template, request
 
 from .store import (
     InvalidVibration,
+    MissingSegment,
     RecordNotFound,
+    RepairError,
     SimulatedFailure,
     SnapshotStore,
     StoreError,
@@ -36,11 +38,13 @@ def create_app(data_root: str | None = None) -> Flask:
 
     @app.get("/api/segments")
     def api_segments():
-        """返回当前版本的全部段及其当前 min/max。"""
+        """返回当前版本的全部段及其当前 min/max，并标出缺失（无法读取）的段。"""
         snap = store.current()
+        missing = {m["filename"] for m in store.missing_segments()}
         return jsonify(
             {
                 "version": snap.version,
+                "missing_segments": store.missing_segments(),
                 "segments": [
                     {
                         "name": s.name,
@@ -49,6 +53,7 @@ def create_app(data_root: str | None = None) -> Flask:
                         "max_value": s.max_value,
                         "record_count": s.record_count,
                         "path": s.path,
+                        "missing": s.filename in missing,
                     }
                     for s in snap.segments
                 ],
@@ -64,6 +69,18 @@ def create_app(data_root: str | None = None) -> Flask:
             return jsonify({"error": "区间上下限必须是数字"}), 400
         try:
             result = store.query(low, high)
+        except MissingSegment as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "kind": "missing_segment",
+                        "version": exc.version,
+                        "missing_segments": exc.segments,
+                    }
+                ),
+                409,
+            )
         except StoreError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(
@@ -80,10 +97,75 @@ def create_app(data_root: str | None = None) -> Flask:
 
     @app.get("/api/records/<record_id>")
     def api_record(record_id: str):
-        record = store.get_record(record_id)
+        try:
+            record = store.get_record(record_id)
+        except MissingSegment as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "kind": "missing_segment",
+                        "version": exc.version,
+                        "missing_segments": exc.segments,
+                    }
+                ),
+                409,
+            )
         if record is None:
             return jsonify({"error": f"找不到记录 {record_id}"}), 404
         return jsonify({"version": store.current().version, "record": record})
+
+    @app.get("/api/repair/candidates")
+    def api_repair_candidates():
+        """列出当前版本缺失段与可选的祖先重建来源。"""
+        snap = store.current()
+        return jsonify(
+            {
+                "version": snap.version,
+                "missing_segments": store.missing_segments(),
+                "ancestors": store.ancestor_versions(),
+            }
+        )
+
+    @app.post("/api/repair")
+    def api_repair():
+        """按祖先版本 + 更正链重建缺失段，成功发布新版本。"""
+        payload = request.get_json(silent=True) or {}
+        ancestor = payload.get("ancestor_version")
+        segments = payload.get("segments")
+        if not isinstance(segments, list):
+            segments = None
+        simulate_write_failure = bool(payload.get("simulate_write_failure", False))
+        try:
+            result = store.repair_missing(
+                ancestor, segments=segments, simulate_write_failure=simulate_write_failure
+            )
+        except MissingSegment as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "kind": "missing_segment",
+                        "missing_segments": exc.segments,
+                    }
+                ),
+                409,
+            )
+        except RepairError as exc:
+            status = 409 if exc.kind == "repair_not_needed" else 400
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "kind": exc.kind,
+                        "version": store.current().version,
+                    }
+                ),
+                status,
+            )
+        except StoreError as exc:
+            return jsonify({"error": str(exc), "kind": "store_error"}), 400
+        return jsonify(result)
 
     @app.post("/api/correct")
     def api_correct():
@@ -97,6 +179,17 @@ def create_app(data_root: str | None = None) -> Flask:
             return jsonify({"error": str(exc), "kind": "invalid_vibration"}), 400
         except RecordNotFound as exc:
             return jsonify({"error": str(exc), "kind": "record_not_found"}), 404
+        except MissingSegment as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "kind": "missing_segment",
+                        "missing_segments": exc.segments,
+                    }
+                ),
+                409,
+            )
         except SimulatedFailure as exc:
             # 模拟失败按 500 返回，语义上代表"更正未生效"
             return jsonify({"error": str(exc), "kind": "simulated_failure"}), 500

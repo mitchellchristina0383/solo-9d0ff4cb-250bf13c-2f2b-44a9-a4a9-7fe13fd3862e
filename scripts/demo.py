@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""内置演示脚本：走查"试查 → 暂停 → 更正/模拟失败 → 再试查"。
+"""内置演示脚本：走查"试查 → 暂停 → 更正/模拟失败 → 再试查"，以及缺失段重建。
 
 用法：
   python3 -I scripts/demo.py                # 交互模式，更正提交前暂停等待确认
   python3 -I scripts/demo.py --auto         # 自动模式，不暂停
   python3 -I scripts/demo.py --auto --fail  # 自动模式且模拟更正失败
+  python3 -I scripts/demo.py --repair-demo  # 删除一个当前版本 CSV 并演示网页重建
   python3 -I scripts/demo.py --base-url http://localhost:8000
 
 脚本只依赖标准库，通过 HTTP 调用运行中的服务（默认 http://localhost:8000）。
+注意：--repair-demo 会直接删除数据目录中的当前版本 CSV（模拟误删），
+仅用于演示；容器内路径为 /data，本地默认 ./data。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -49,13 +53,42 @@ def show_query(title: str, base_url: str) -> None:
         print(f"  - {path}")
 
 
+def repair_demo(data_root: str) -> int:
+    """删除当前版本的一个 CSV（模拟误删），再通过网页 API 的同一接口重建。"""
+    current_path = os.path.join(data_root, "CURRENT")
+    with open(current_path, encoding="utf-8") as f:
+        version = int(f.read().strip())
+    target = os.path.join(data_root, "versions", f"v{version:06d}", "evening.csv")
+    if not os.path.isfile(target):
+        print(f"找不到可删除的演示文件：{target}", file=sys.stderr)
+        return 1
+    os.remove(target)  # 模拟值班员误删当前版 CSV
+    print(f"已模拟误删当前版本 v{version} 的 CSV：{target}")
+    print("请打开原网页 → ④ 缺失段重建 → 选择祖先版本 v1 → 重建并发布。")
+    print("（也可直接调用 POST /api/repair：{\"ancestor_version\": 1, \"segments\": [\"晚班\"]}）")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="风机振动复核演示")
     parser.add_argument("--base-url", default="http://localhost:8000")
     parser.add_argument("--auto", action="store_true", help="自动模式，不暂停")
     parser.add_argument("--fail", action="store_true", help="模拟更正失败")
+    parser.add_argument(
+        "--repair-demo",
+        action="store_true",
+        help="删除当前版本一个 CSV（模拟误删），随后在网页上演示重建",
+    )
+    parser.add_argument(
+        "--data-root",
+        default=os.environ.get("VIBRATION_DATA_ROOT", "data"),
+        help="--repair-demo 使用的数据目录（容器内为 /data）",
+    )
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
+
+    if args.repair_demo:
+        return repair_demo(args.data_root)
 
     status, seg = call("GET", f"{base}/api/segments")
     if status != 200:

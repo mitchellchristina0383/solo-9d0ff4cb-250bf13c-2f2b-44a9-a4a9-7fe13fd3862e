@@ -94,12 +94,35 @@
       <div id="correct-msg" class="msg"></div>
     </div>
 
+    <div class="card full" id="repair-card">
+      <h2>④ 缺失段重建（当前版本 CSV 误删后）</h2>
+      <p class="muted" style="margin-top:0">
+        选择要重建的班次与一个仍可读的祖先版本：系统会从祖先 CSV 出发，把之后的每一次更正
+        （old_value → new_value）逐笔回放并核对旧读数，再校验重建后的行数与极值是否与当前清单一致，
+        通过后作为新版本发布。<b>断档、核对不符或写入失败时不会发布，当前状态保持不变。</b>
+      </p>
+      <div id="repair-status" class="msg" style="display:block"></div>
+      <div id="repair-form">
+        <label>要重建的段（当前缺失的段）</label>
+        <div id="repair-segments" class="muted">加载中…</div>
+        <label>祖先版本（需在当前版本之前、更正链完整且 CSV 可读）</label>
+        <select id="r-ancestor" style="width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:6px;font-size:14px"></select>
+        <label style="margin-top:8px"><input type="checkbox" id="r-fail" /> 模拟写入失败（不发布，仅验证失败提示与保留原状态）</label>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" id="btn-repair">重建并发布</button>
+          <button id="btn-refresh-repair">刷新候选</button>
+        </div>
+      </div>
+      <div id="repair-detail" style="display:none;margin-top:12px"></div>
+    </div>
+
     <div class="card full">
       <h2>③ 当前版本各段范围（manifest，用于查询剪枝）</h2>
       <table>
         <thead><tr><th>段（班次）</th><th>CSV 文件</th><th>当前最小值</th><th>当前最大值</th><th>记录数</th></tr></thead>
         <tbody id="seg-body"></tbody>
       </table>
+      <p class="muted" id="seg-hint" style="display:none;color:var(--err)"></p>
     </div>
   </div>
 

@@ -7,16 +7,22 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
 
 from app import create_app
 from app.store import (
+    ChainBroken,
     InvalidVibration,
+    MissingSegment,
     RecordNotFound,
+    RepairNotNeeded,
+    RepairWriteFailed,
     SimulatedFailure,
     SnapshotStore,
+    VerificationError,
 )
 
 
@@ -182,6 +188,323 @@ class ConcurrencyTests(StoreTestBase):
         self.assertGreaterEqual(len(versions), 2)
         self.assertEqual(self.store.current().version, 4)
         self.assertEqual(self.store.get_record("R0003")["vibration"], 5.9)
+
+
+class MissingSegmentTests(StoreTestBase):
+    def _remove(self, segment_name: str) -> str:
+        seg = self.seg(self.store.current(), segment_name)
+        os.remove(seg.path)
+        return seg.path
+
+    def test_query_needing_missing_segment_reports_missing_others_still_work(self):
+        self._remove("晚班")  # 晚班范围 3.6~7.1
+        # 需要晚班的区间 → 报缺段
+        with self.assertRaises(MissingSegment) as ctx:
+            self.store.query(4.0, 6.0)
+        self.assertEqual(ctx.exception.version, 1)
+        self.assertEqual([s["name"] for s in ctx.exception.segments], ["晚班"])
+        # 与缺失段不相交的区间照常完成（白班 2.4~6.2 仍有交集，夜班也参与）
+        result = self.store.query(8.0, 9.5)
+        self.assertEqual([s["name"] for s in result.skipped_segments], ["白班", "晚班"])
+        self.assertEqual({h["record_id"] for h in result.hits}, {"R0011", "R0012"})
+        self.assertEqual(result.version, 1)
+
+    def test_query_pruned_missing_segment_does_not_error(self):
+        self._remove("晚班")
+        # [7.5,10] 与晚班不相交：即便晚班文件缺失，也不应报错
+        result = self.store.query(7.5, 10.0)
+        self.assertEqual([s["name"] for s in result.skipped_segments], ["白班", "晚班"])
+        self.assertEqual({h["record_id"] for h in result.hits}, {"R0011", "R0012"})
+
+    def test_correct_requires_complete_current_version(self):
+        self._remove("晚班")
+        with self.assertRaises(MissingSegment):
+            self.store.correct("R0001", 2.5)
+        self.assertEqual(self.store.current().version, 1)
+        self.assertEqual(self.store.get_record("R0001")["vibration"], 2.4)
+
+    def test_get_record_reports_missing_when_not_found_elsewhere(self):
+        self._remove("晚班")
+        with self.assertRaises(MissingSegment):
+            self.store.get_record("R9999")
+        self.assertEqual(self.store.get_record("R0001")["vibration"], 2.4)
+
+    def test_missing_segments_api_lists_missing(self):
+        self._remove("晚班")
+        app = create_app(data_root=self.data_root)
+        data = app.test_client().get("/api/segments").get_json()
+        self.assertEqual([m["name"] for m in data["missing_segments"]], ["晚班"])
+        self.assertEqual(
+            [s["missing"] for s in data["segments"]], [False, True, False]
+        )
+
+
+class RepairTests(StoreTestBase):
+    def _remove(self, segment_name: str) -> str:
+        seg = self.seg(self.store.current(), segment_name)
+        os.remove(seg.path)
+        return seg.path
+
+    def _correct_many(self):
+        # 多次更正：既有跨段影响，也有同段多次改写
+        self.store.correct("R0003", 5.8)   # v2 白班 R0003 4.7→5.8
+        self.store.correct("R0007", 2.0)   # v3 晚班 R0007 5.5→2.0
+        self.store.correct("R0003", 3.3)   # v4 白班再次更正 5.8→3.3
+        self.store.correct("R0006", 6.9)   # v5 晚班 R0006 4.2→6.9
+
+    def test_repair_after_multiple_corrections_restores_current_readings(self):
+        self._correct_many()
+        self.assertEqual(self.store.current().version, 5)
+        expected = {
+            "R0003": 3.3, "R0007": 2.0, "R0006": 6.9,
+        }
+        self._remove("晚班")
+        self._remove("白班")
+        result = self.store.repair_missing(1, segments=["晚班", "白班"])
+        self.assertEqual(result["version"], 6)
+        self.assertEqual(result["ancestor_version"], 1)
+        self.assertEqual(set(result["repaired_segments"]), {"白班", "晚班"})
+        # 逐笔核对覆盖了影响重建段的更正（v2/v3/v4/v5 共 4 笔）
+        self.assertEqual(
+            [(c["version"], c["record_id"]) for c in result["verified_corrections"]],
+            [(2, "R0003"), (3, "R0007"), (4, "R0003"), (5, "R0006")],
+        )
+        for rid, value in expected.items():
+            self.assertAlmostEqual(self.store.get_record(rid)["vibration"], value)
+        # 重建后行数与极值仍与当前清单一致（repair 已内部校验，这里再复核一次）
+        snap = self.store.current()
+        for seg in snap.segments:
+            rows = self.store._read_csv(seg.path)
+            values = [float(r["vibration"]) for r in rows]
+            self.assertEqual(len(rows), seg.record_count)
+            self.assertAlmostEqual(min(values), seg.min_value)
+            self.assertAlmostEqual(max(values), seg.max_value)
+        # 重建后区间查询恢复正常（全量区间应命中全部 12 条）
+        q = self.store.query(0.0, 10.0)
+        self.assertEqual(q.version, 6)
+        self.assertEqual(len(q.hits), 12)
+        self.assertIn("R0006", {h["record_id"] for h in self.store.query(6.0, 7.2).hits})
+
+    def test_repair_with_later_ancestor_only_applies_remaining_corrections(self):
+        self._correct_many()
+        self._remove("晚班")
+        result = self.store.repair_missing(3, segments=["晚班"])
+        # 从 v3 恢复晚班：v4 是白班更正（不在重建段内，不影响晚班内容），v5 改写晚班 R0006
+        self.assertEqual(
+            [(c["version"], c["record_id"]) for c in result["verified_corrections"]],
+            [(5, "R0006")],
+        )
+        self.assertAlmostEqual(self.store.get_record("R0007")["vibration"], 2.0)
+        self.assertAlmostEqual(self.store.get_record("R0006")["vibration"], 6.9)
+
+    def test_repair_again_after_more_corrections(self):
+        self._correct_many()
+        self._remove("晚班")
+        self.store.repair_missing(1, segments=["晚班"])  # v6 重建晚班
+        self.store.correct("R0008", 4.4)                  # v7 晚班 7.1→4.4
+        self._remove("晚班")
+        # 已发布的 v6 是重建版本（无 correction 但有 repair 记录），链路应仍然完整
+        result = self.store.repair_missing(1, segments=["晚班"])
+        self.assertEqual(result["version"], 8)
+        self.assertEqual(
+            [(c["version"], c["record_id"]) for c in result["verified_corrections"]],
+            [(3, "R0007"), (5, "R0006"), (7, "R0008")],
+        )
+        self.assertAlmostEqual(self.store.get_record("R0008")["vibration"], 4.4)
+        self.assertAlmostEqual(self.store.get_record("R0006")["vibration"], 6.9)
+        self.assertEqual(len(self.store.query(0.0, 10.0).hits), 12)
+
+    def test_repair_persists_across_restart(self):
+        self._correct_many()
+        self._remove("晚班")
+        self.store.repair_missing(1, segments=["晚班"])
+        repaired_version = self.store.current().version
+        # 模拟重启：新建 store 从 CURRENT 读取
+        restarted = SnapshotStore(self.data_root)
+        self.assertEqual(restarted.current().version, repaired_version)
+        self.assertAlmostEqual(restarted.get_record("R0006")["vibration"], 6.9)
+        self.assertAlmostEqual(restarted.get_record("R0007")["vibration"], 2.0)
+        # 4.0~7.0：白班 R0004(6.2)、晚班 R0006(6.9)、夜班 R0009(5.9)/R0010(6.8)
+        self.assertEqual(len(restarted.query(4.0, 7.0).hits), 4)
+
+    def test_broken_chain_is_rejected_and_state_preserved(self):
+        self._correct_many()
+        self._remove("晚班")
+        before_version = self.store.current().version
+        # 删除链路中一版的 manifest，制造断档
+        os.remove(
+            os.path.join(self.data_root, "versions", "v000004", "manifest.json")
+        )
+        before_dirs = sorted(os.listdir(os.path.join(self.data_root, "versions")))
+        with self.assertRaises(ChainBroken) as ctx:
+            self.store.repair_missing(1, segments=["晚班"])
+        self.assertIn("v000004", str(ctx.exception))
+        self.assertEqual(self.store.current().version, before_version)
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(self.data_root, "versions"))), before_dirs
+        )
+        # 缺段仍在，说明未发布半成品
+        with self.assertRaises(MissingSegment):
+            self.store.query(4.0, 6.0)
+        # 断档在 v4，任何更新版本也无法跨越；从 v3 起仍会因 v4 断档被拒
+        with self.assertRaises(ChainBroken):
+            self.store.repair_missing(3, segments=["晚班"])
+        self.assertEqual(self.store.current().version, before_version)
+
+    def test_verification_mismatch_is_rejected(self):
+        self._correct_many()
+        self._remove("晚班")
+        manifest_path = os.path.join(self.data_root, "versions", "v000005", "manifest.json")
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        # 篡改更正前读数，使回放时与重建值不符
+        manifest["correction"]["old_value"] = 123.0
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False)
+        before_version = self.store.current().version
+        with self.assertRaises(VerificationError) as ctx:
+            self.store.repair_missing(1, segments=["晚班"])
+        self.assertIn("old_value", str(ctx.exception))
+        self.assertEqual(self.store.current().version, before_version)
+
+    def test_range_mismatch_with_current_manifest_is_rejected(self):
+        self._correct_many()
+        self._remove("晚班")
+        # 篡改当前清单中晚班的极值，使重建结果与清单不一致
+        manifest_path = os.path.join(self.data_root, "versions", "v000005", "manifest.json")
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        for item in manifest["segments"]:
+            if item["name"] == "晚班":
+                item["min_value"] = 0.5
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False)
+        self.store._snapshot = self.store._load_snapshot(self.store.current().version)
+        with self.assertRaises(VerificationError) as ctx:
+            self.store.repair_missing(1, segments=["晚班"])
+        self.assertIn("min_value", str(ctx.exception))
+
+    def test_simulated_write_failure_keeps_state(self):
+        self._correct_many()
+        self._remove("晚班")
+        before_version = self.store.current().version
+        before_dirs = sorted(os.listdir(os.path.join(self.data_root, "versions")))
+        with self.assertRaises(RepairWriteFailed):
+            self.store.repair_missing(1, segments=["晚班"], simulate_write_failure=True)
+        self.assertEqual(self.store.current().version, before_version)
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(self.data_root, "versions"))), before_dirs
+        )
+
+    def test_repair_not_needed(self):
+        with self.assertRaises(RepairNotNeeded):
+            self.store.repair_missing(1)
+
+    def test_repair_rejects_bad_ancestor_and_non_missing_segment(self):
+        self._correct_many()
+        self._remove("晚班")
+        with self.assertRaises(Exception):
+            self.store.repair_missing(5)  # 当前版本不能作为祖先
+        with self.assertRaises(Exception):
+            self.store.repair_missing(1, segments=["白班"])  # 白班并未缺失
+        self.assertEqual(self.store.current().version, 5)
+
+    def test_ancestor_candidates_report_chain_status(self):
+        self._correct_many()
+        self._remove("晚班")
+        os.remove(os.path.join(self.data_root, "versions", "v000004", "manifest.json"))
+        cands = {c["version"]: c for c in self.store.ancestor_versions()}
+        self.assertNotIn(5, cands)  # 当前版本不在祖先列表
+        # 回放链从祖先的下一版开始：v3 只需 v4→v5，链路完整；
+        # v1/v2 需要跨过缺失的 v4 manifest，而 v4 自身不可读
+        self.assertTrue(cands[3]["chain_intact"])
+        self.assertFalse(cands[1]["chain_intact"])
+        self.assertFalse(cands[4]["manifest_readable"])
+        self.assertIn("v000004", cands[1]["chain_error"])
+
+
+class RepairHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_root = os.path.join(self.tmp.name, "data")
+        self.app = create_app(data_root=self.data_root)
+        self.client = self.app.test_client()
+
+    def _correct(self, rid, value):
+        resp = self.client.post("/api/correct", json={"record_id": rid, "new_value": value})
+        self.assertEqual(resp.status_code, 200)
+
+    def _remove(self, name):
+        store = self.app.extensions["vibration_store"]
+        seg = next(s for s in store.current().segments if s.name == name)
+        os.remove(seg.path)
+
+    def test_query_api_reports_missing_segment_with_409(self):
+        self._remove("晚班")
+        resp = self.client.get("/api/query?low=4&high=6")
+        self.assertEqual(resp.status_code, 409)
+        data = resp.get_json()
+        self.assertEqual(data["kind"], "missing_segment")
+        self.assertEqual([m["name"] for m in data["missing_segments"]], ["晚班"])
+        # 其余查询照常
+        ok = self.client.get("/api/query?low=8&high=9.5")
+        self.assertEqual(ok.status_code, 200)
+
+    def test_repair_candidates_and_repair_endpoint(self):
+        self._correct("R0003", 5.8)
+        self._correct("R0007", 2.0)
+        self._remove("晚班")
+        cands = self.client.get("/api/repair/candidates").get_json()
+        self.assertEqual(cands["version"], 3)
+        self.assertEqual([m["name"] for m in cands["missing_segments"]], ["晚班"])
+        self.assertTrue(all(a["chain_intact"] for a in cands["ancestors"]))
+
+        resp = self.client.post(
+            "/api/repair", json={"ancestor_version": 1, "segments": ["晚班"]}
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["version"], 4)
+        # 逐笔核对链路中的两次更正；其中只有晚班的 R0007 需要改动重建内容
+        self.assertEqual(
+            [(c["version"], c["record_id"]) for c in data["verified_corrections"]],
+            [(3, "R0007")],
+        )
+        self.assertTrue(all(c["ok"] for c in data["checks"]))
+        # 修复后可查询到恢复的读数（R0007 已被更正为 2.0，不在区间内；
+        # R0006=4.2、R0008=7.1 仍在晚班段且应可查）
+        q = self.client.get("/api/query?low=5&high=7.2").get_json()
+        self.assertEqual(q["version"], 4)
+        self.assertIn("R0008", {h["record_id"] for h in q["hits"]})
+        self.assertNotIn("R0007", {h["record_id"] for h in q["hits"]})
+        self.assertEqual(self.client.get("/api/records/R0007").get_json()["record"]["vibration"], 2.0)
+
+    def test_repair_endpoint_chain_broken_returns_error_and_keeps_state(self):
+        self._correct("R0003", 5.8)
+        self._correct("R0007", 2.0)
+        self._remove("晚班")
+        os.remove(os.path.join(self.data_root, "versions", "v000002", "manifest.json"))
+        resp = self.client.post(
+            "/api/repair", json={"ancestor_version": 1, "segments": ["晚班"]}
+        )
+        self.assertEqual(resp.status_code, 400)
+        data = resp.get_json()
+        self.assertEqual(data["kind"], "chain_broken")
+        self.assertEqual(data["version"], 3)
+        self.assertEqual(self.client.get("/api/segments").get_json()["version"], 3)
+
+    def test_repair_endpoint_simulated_write_failure(self):
+        # 模拟写入失败需要一个可用的祖先版本（修复时先在网页上选祖先再勾选）
+        self._correct("R0003", 5.8)
+        self._remove("晚班")
+        resp = self.client.post(
+            "/api/repair",
+            json={"ancestor_version": 1, "segments": ["晚班"], "simulate_write_failure": True},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.get_json()["kind"], "write_failed")
+        self.assertEqual(self.client.get("/api/segments").get_json()["version"], 2)
 
 
 class HttpApiTests(unittest.TestCase):
